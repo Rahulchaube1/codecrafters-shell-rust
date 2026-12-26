@@ -1,22 +1,27 @@
 use std::io::{self, BufRead, Read, Write};
 
 use crate::builtins::BUILTINS;
+use crate::completion::CompletionRegistry;
 use crate::history::History;
 use crate::path;
 
 /// Read a single command line with `$ ` prompt, supporting raw-mode Tab completion
 /// and Up/Down history navigation on Linux TTYs, and falling back to line-buffered stdin otherwise.
-pub fn read_command_line(history: &History) -> io::Result<Option<String>> {
+pub fn read_command_line(
+    history: &History,
+    completions: &CompletionRegistry,
+) -> io::Result<Option<String>> {
     print!("$ ");
     io::stdout().flush()?;
 
     #[cfg(target_os = "linux")]
     {
         if is_stdin_tty() {
-            return read_tty_line(history);
+            return read_tty_line(history, completions);
         }
     }
 
+    let _ = completions;
     let mut line = String::new();
     let n = io::stdin().lock().read_line(&mut line)?;
     if n == 0 {
@@ -92,7 +97,10 @@ mod linux_tty {
 use linux_tty::{is_stdin_tty, RawModeGuard};
 
 #[cfg(target_os = "linux")]
-fn read_tty_line(history: &History) -> io::Result<Option<String>> {
+fn read_tty_line(
+    history: &History,
+    completions: &CompletionRegistry,
+) -> io::Result<Option<String>> {
     let _guard = RawModeGuard::enter()?;
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout();
@@ -133,44 +141,80 @@ fn read_tty_line(history: &History) -> io::Result<Option<String>> {
                 }
             }
             b'\t' => {
-                // Command-name Tab completion (single match, LCP, or double-Tab listing)
-                if !buffer.contains(' ') {
-                    let matches = path::complete_command_names(&buffer, BUILTINS);
-                    match matches.len() {
-                        0 => {
-                            stdout.write_all(b"\x07")?;
-                            stdout.flush()?;
-                            tab_pressed = false;
-                        }
-                        1 => {
-                            let full = &matches[0];
-                            let suffix = &full[buffer.len()..];
-                            buffer.push_str(suffix);
-                            buffer.push(' ');
-                            write!(stdout, "{suffix} ")?;
-                            stdout.flush()?;
-                            tab_pressed = false;
-                        }
-                        _ => {
-                            let lcp = path::longest_common_prefix(&matches);
-                            if lcp.len() > buffer.len() {
-                                let suffix = &lcp[buffer.len()..];
-                                buffer.push_str(suffix);
-                                write!(stdout, "{suffix}")?;
-                                stdout.flush()?;
-                                tab_pressed = false;
-                            } else if !tab_pressed {
+                if let Some(last_space) = buffer.rfind(' ') {
+                    // Argument completion: programmable completion first, then filename completion.
+                    let arg_prefix = buffer[last_space + 1..].to_string();
+                    let arg_len = arg_prefix.len();
+                    let cmd_name = buffer.split_whitespace().next().unwrap_or("").to_string();
+
+                    if let Some(prog_matches) = completions.complete(&cmd_name, &arg_prefix) {
+                        apply_word_completion(
+                            &mut buffer,
+                            arg_len,
+                            &prog_matches,
+                            &mut tab_pressed,
+                            &mut stdout,
+                        )?;
+                    } else {
+                        let file_matches = path::complete_filenames(&arg_prefix);
+                        match file_matches.len() {
+                            0 => {
                                 stdout.write_all(b"\x07")?;
-                                stdout.flush()?;
-                                tab_pressed = true;
-                            } else {
-                                let listing = matches.join("  ");
-                                write!(stdout, "\n{listing}\n$ {buffer}")?;
                                 stdout.flush()?;
                                 tab_pressed = false;
                             }
+                            1 => {
+                                let m = &file_matches[0];
+                                let suffix = &m.full_token[arg_len..];
+                                buffer.push_str(suffix);
+                                if !m.is_dir {
+                                    buffer.push(' ');
+                                    write!(stdout, "{suffix} ")?;
+                                } else {
+                                    write!(stdout, "{suffix}")?;
+                                }
+                                stdout.flush()?;
+                                tab_pressed = false;
+                            }
+                            _ => {
+                                let full_tokens: Vec<String> = file_matches
+                                    .iter()
+                                    .map(|m| m.full_token.clone())
+                                    .collect();
+                                let lcp = path::longest_common_prefix(&full_tokens);
+                                if lcp.len() > arg_len {
+                                    let suffix = &lcp[arg_len..];
+                                    buffer.push_str(suffix);
+                                    write!(stdout, "{suffix}")?;
+                                    stdout.flush()?;
+                                    tab_pressed = false;
+                                } else if !tab_pressed {
+                                    stdout.write_all(b"\x07")?;
+                                    stdout.flush()?;
+                                    tab_pressed = true;
+                                } else {
+                                    let listing: Vec<&str> = file_matches
+                                        .iter()
+                                        .map(|m| m.display_name.as_str())
+                                        .collect();
+                                    write!(stdout, "\n{}\n$ {buffer}", listing.join("  "))?;
+                                    stdout.flush()?;
+                                    tab_pressed = false;
+                                }
+                            }
                         }
                     }
+                } else {
+                    // Command-name Tab completion (builtins + PATH executables)
+                    let matches = path::complete_command_names(&buffer, BUILTINS);
+                    let buf_len = buffer.len();
+                    apply_word_completion(
+                        &mut buffer,
+                        buf_len,
+                        &matches,
+                        &mut tab_pressed,
+                        &mut stdout,
+                    )?;
                 }
             }
             0x1b => {
@@ -225,4 +269,50 @@ fn read_tty_line(history: &History) -> io::Result<Option<String>> {
             _ => {}
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn apply_word_completion(
+    buffer: &mut String,
+    prefix_len: usize,
+    matches: &[String],
+    tab_pressed: &mut bool,
+    stdout: &mut io::Stdout,
+) -> io::Result<()> {
+    match matches.len() {
+        0 => {
+            stdout.write_all(b"\x07")?;
+            stdout.flush()?;
+            *tab_pressed = false;
+        }
+        1 => {
+            let full = &matches[0];
+            let suffix = &full[prefix_len..];
+            buffer.push_str(suffix);
+            buffer.push(' ');
+            write!(stdout, "{suffix} ")?;
+            stdout.flush()?;
+            *tab_pressed = false;
+        }
+        _ => {
+            let lcp = path::longest_common_prefix(matches);
+            if lcp.len() > prefix_len {
+                let suffix = &lcp[prefix_len..];
+                buffer.push_str(suffix);
+                write!(stdout, "{suffix}")?;
+                stdout.flush()?;
+                *tab_pressed = false;
+            } else if !*tab_pressed {
+                stdout.write_all(b"\x07")?;
+                stdout.flush()?;
+                *tab_pressed = true;
+            } else {
+                let listing = matches.join("  ");
+                write!(stdout, "\n{listing}\n$ {buffer}")?;
+                stdout.flush()?;
+                *tab_pressed = false;
+            }
+        }
+    }
+    Ok(())
 }

@@ -2,11 +2,12 @@ use std::env;
 use std::io::Write;
 use std::path::Path;
 
+use crate::completion::CompletionRegistry;
 use crate::history::History;
 use crate::path;
 
 /// All shell builtins recognized by `type`, execution, and Tab completion.
-pub const BUILTINS: &[&str] = &["echo", "exit", "type", "pwd", "cd", "history"];
+pub const BUILTINS: &[&str] = &["echo", "exit", "type", "pwd", "cd", "history", "complete"];
 
 pub fn is_builtin(name: &str) -> bool {
     BUILTINS.contains(&name)
@@ -25,6 +26,7 @@ pub fn run_builtin(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
     history: &mut History,
+    completions: &mut CompletionRegistry,
 ) -> BuiltinAction {
     if args.is_empty() {
         return BuiltinAction::Continue;
@@ -125,6 +127,80 @@ pub fn run_builtin(
             let _ = stdout.flush();
             BuiltinAction::Continue
         }
+        "complete" => {
+            handle_complete(&args[1..], stdout, stderr, completions);
+            BuiltinAction::Continue
+        }
         _ => BuiltinAction::Continue,
+    }
+}
+
+fn handle_complete(
+    args: &[String],
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    completions: &mut CompletionRegistry,
+) {
+    if args.is_empty() {
+        for (cmd, wordlist) in completions.iter() {
+            let _ = writeln!(stdout, "complete -W '{wordlist}' {cmd}");
+        }
+        let _ = stdout.flush();
+        return;
+    }
+
+    match args[0].as_str() {
+        "-p" => {
+            if args.len() == 1 {
+                for (cmd, wordlist) in completions.iter() {
+                    let _ = writeln!(stdout, "complete -W '{wordlist}' {cmd}");
+                }
+            } else {
+                for cmd in &args[1..] {
+                    if let Some(wordlist) = completions.get(cmd) {
+                        let _ = writeln!(stdout, "complete -W '{wordlist}' {cmd}");
+                    } else {
+                        let _ = writeln!(stderr, "complete: {cmd}: no completion specification");
+                    }
+                }
+            }
+            let _ = stdout.flush();
+            let _ = stderr.flush();
+        }
+        "-W" => {
+            if args.len() < 3 {
+                let _ = writeln!(stderr, "complete: -W: option requires an argument");
+                let _ = stderr.flush();
+                return;
+            }
+            let wordlist = &args[1];
+            for cmd in &args[2..] {
+                completions.register(cmd.clone(), wordlist.clone());
+            }
+        }
+        "-r" => {
+            if args.len() == 1 {
+                completions.clear();
+            } else {
+                for cmd in &args[1..] {
+                    if !completions.remove(cmd) {
+                        let _ = writeln!(stderr, "complete: {cmd}: no completion specification");
+                    }
+                }
+                let _ = stderr.flush();
+            }
+        }
+        _ => {
+            // Print specs if invoked with command names directly.
+            for cmd in args {
+                if let Some(wordlist) = completions.get(cmd) {
+                    let _ = writeln!(stdout, "complete -W '{wordlist}' {cmd}");
+                } else {
+                    let _ = writeln!(stderr, "complete: {cmd}: no completion specification");
+                }
+            }
+            let _ = stdout.flush();
+            let _ = stderr.flush();
+        }
     }
 }

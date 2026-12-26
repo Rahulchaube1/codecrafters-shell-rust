@@ -81,3 +81,54 @@ pub fn longest_common_prefix(items: &[String]) -> String {
         .map(|(a, _)| a)
         .collect()
 }
+
+/// A filename/directory Tab-completion candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilenameMatch {
+    /// Full argument token including any directory prefix (e.g. `dir/sub/` or `dir/file.txt`).
+    pub full_token: String,
+    /// Basename for double-Tab listing (with trailing `/` for directories).
+    pub display_name: String,
+    pub is_dir: bool,
+}
+
+/// Complete file and directory names for `arg_prefix` (supports nested paths like `dir/sub/fi`).
+pub fn complete_filenames(arg_prefix: &str) -> Vec<FilenameMatch> {
+    let (dir_prefix, file_prefix, search_dir) = if let Some(slash) = arg_prefix.rfind('/') {
+        let dp = &arg_prefix[..=slash];
+        let fp = &arg_prefix[slash + 1..];
+        (dp, fp, Path::new(dp))
+    } else {
+        ("", arg_prefix, Path::new("."))
+    };
+
+    let Ok(entries) = fs::read_dir(search_dir) else {
+        return Vec::new();
+    };
+
+    let mut matches = Vec::new();
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(name_str) = fname.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(file_prefix) {
+            continue;
+        }
+        let is_dir = entry.path().is_dir();
+        let display_name = if is_dir {
+            format!("{name_str}/")
+        } else {
+            name_str.to_string()
+        };
+        let full_token = format!("{dir_prefix}{display_name}");
+        matches.push(FilenameMatch {
+            full_token,
+            display_name,
+            is_dir,
+        });
+    }
+
+    matches.sort_by(|a, b| a.display_name.cmp(&b.display_name));
+    matches
+}

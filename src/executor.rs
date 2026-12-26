@@ -4,6 +4,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 
 use crate::builtins::{is_builtin, run_builtin, BuiltinAction};
+use crate::completion::CompletionRegistry;
 use crate::history::History;
 use crate::parser::{CommandSpec, Redirect};
 use crate::path;
@@ -20,8 +21,26 @@ fn open_redirect(redir: &Redirect) -> io::Result<File> {
     opts.open(&redir.path)
 }
 
-/// Create a connected OS pipe `(reader_file, writer_file)` without external crates.
-#[cfg(unix)]
+/// Create a connected OS pipe `(reader_file, writer_file)` with `O_CLOEXEC` so child
+/// processes never inherit unrelated pipe write-ends (preventing pipeline EOF deadlocks).
+#[cfg(target_os = "linux")]
+fn create_os_pipe() -> io::Result<(File, File)> {
+    use std::os::fd::FromRawFd;
+    const O_CLOEXEC: i32 = 0x80000;
+    extern "C" {
+        fn pipe2(fds: *mut i32, flags: i32) -> i32;
+    }
+    let mut fds = [0i32; 2];
+    let rc = unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let reader = unsafe { File::from_raw_fd(fds[0]) };
+    let writer = unsafe { File::from_raw_fd(fds[1]) };
+    Ok((reader, writer))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
 fn create_os_pipe() -> io::Result<(File, File)> {
     use std::os::fd::FromRawFd;
     extern "C" {
@@ -38,20 +57,28 @@ fn create_os_pipe() -> io::Result<(File, File)> {
 }
 
 /// Execute a parsed pipeline (single command or multi-stage pipeline).
-pub fn execute_pipeline(pipeline: &[CommandSpec], history: &mut History) -> BuiltinAction {
+pub fn execute_pipeline(
+    pipeline: &[CommandSpec],
+    history: &mut History,
+    completions: &mut CompletionRegistry,
+) -> BuiltinAction {
     if pipeline.is_empty() {
         return BuiltinAction::Continue;
     }
 
     if pipeline.len() == 1 {
-        return execute_single(&pipeline[0], history);
+        return execute_single(&pipeline[0], history, completions);
     }
 
-    execute_multi_stage(pipeline, history);
+    execute_multi_stage(pipeline, history, completions);
     BuiltinAction::Continue
 }
 
-fn execute_single(cmd: &CommandSpec, history: &mut History) -> BuiltinAction {
+fn execute_single(
+    cmd: &CommandSpec,
+    history: &mut History,
+    completions: &mut CompletionRegistry,
+) -> BuiltinAction {
     if cmd.args.is_empty() {
         // Still create redirected files if specified with no command.
         if let Some(r) = &cmd.stdout {
@@ -97,7 +124,7 @@ fn execute_single(cmd: &CommandSpec, history: &mut History) -> BuiltinAction {
             Some(f) => f,
             None => &mut std_err,
         };
-        return run_builtin(&cmd.args, out_sink, err_sink, history);
+        return run_builtin(&cmd.args, out_sink, err_sink, history, completions);
     }
 
     let Some(exe_path) = path::find_in_path(name) else {
@@ -144,7 +171,11 @@ fn execute_single(cmd: &CommandSpec, history: &mut History) -> BuiltinAction {
 }
 
 #[cfg(unix)]
-fn execute_multi_stage(pipeline: &[CommandSpec], history: &mut History) {
+fn execute_multi_stage(
+    pipeline: &[CommandSpec],
+    history: &mut History,
+    completions: &mut CompletionRegistry,
+) {
     let n = pipeline.len();
     let mut prev_read: Option<File> = None;
     let mut children: Vec<Child> = Vec::new();
@@ -180,10 +211,9 @@ fn execute_multi_stage(pipeline: &[CommandSpec], history: &mut History) {
             let args_clone = cmd.args.clone();
             let stdout_redir = cmd.stdout.clone();
             let stderr_redir = cmd.stderr.clone();
-            // Snapshot history for read-only builtins in pipeline (e.g., `history | head -n 5`).
             let history_snapshot = history.entries().to_vec();
+            let mut local_completions = completions.clone();
             let handle = thread::spawn(move || {
-                // Drain/drop stdin_file cleanly.
                 drop(stdin_file);
 
                 let mut out_file = match stdout_redir {
@@ -206,8 +236,13 @@ fn execute_multi_stage(pipeline: &[CommandSpec], history: &mut History) {
                 for entry in history_snapshot {
                     local_hist.push(entry);
                 }
-                let _ = run_builtin(&args_clone, out_sink, err_sink, &mut local_hist);
-                // Dropping `out_file` closes the write end of the pipe, signaling EOF downstream.
+                let _ = run_builtin(
+                    &args_clone,
+                    out_sink,
+                    err_sink,
+                    &mut local_hist,
+                    &mut local_completions,
+                );
             });
             threads.push(handle);
             continue;
@@ -263,8 +298,12 @@ fn execute_multi_stage(pipeline: &[CommandSpec], history: &mut History) {
 }
 
 #[cfg(not(unix))]
-fn execute_multi_stage(pipeline: &[CommandSpec], history: &mut History) {
+fn execute_multi_stage(
+    pipeline: &[CommandSpec],
+    history: &mut History,
+    completions: &mut CompletionRegistry,
+) {
     if let Some(last) = pipeline.last() {
-        let _ = execute_single(last, history);
+        let _ = execute_single(last, history, completions);
     }
 }

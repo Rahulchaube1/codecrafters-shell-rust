@@ -104,3 +104,44 @@ fn history_listing_and_file_operations() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn programmable_and_filename_completion() {
+    // 1. Programmable completion builtin (`complete -W`, `complete -p`, missing spec)
+    let script = "type complete\n\
+                  complete -p mycmd\n\
+                  complete -W \"apple apricot banana\" mycmd\n\
+                  complete -p mycmd\n\
+                  exit 0\n";
+    let (stdout, stderr, code) = run_shell(script);
+    assert_eq!(code, 0);
+    assert!(stdout.contains("complete is a shell builtin\n"));
+    assert!(stderr.contains("complete: mycmd: no completion specification\n"));
+    assert!(stdout.contains("complete -W 'apple apricot banana' mycmd\n"));
+
+    // 2. Filename & nested directory completion
+    let dir = std::env::temp_dir().join(format!("shell_fn_comp_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let sub = dir.join("subdir");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(dir.join("pear-17.txt"), b"x").unwrap();
+    std::fs::write(sub.join("nested-1.txt"), b"x").unwrap();
+
+    let matches = codecrafters_shell::path::complete_filenames(&format!("{}/pear-", dir.display()));
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].display_name, "pear-17.txt");
+    assert!(!matches[0].is_dir);
+
+    let dir_matches =
+        codecrafters_shell::path::complete_filenames(&format!("{}/sub", dir.display()));
+    assert_eq!(dir_matches.len(), 1);
+    assert_eq!(dir_matches[0].display_name, "subdir/");
+    assert!(dir_matches[0].is_dir);
+
+    let nested =
+        codecrafters_shell::path::complete_filenames(&format!("{}/subdir/nes", dir.display()));
+    assert_eq!(nested.len(), 1);
+    assert_eq!(nested[0].display_name, "nested-1.txt");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
