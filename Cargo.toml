@@ -1,0 +1,19 @@
+[package]
+name = "codecrafters-shell"
+version = "0.1.0"
+edition = "2021"
+description = "A zero-dependency POSIX-style shell implementation in Rust"
+
+[lib]
+name = "codecrafters_shell"
+path = "src/lib.rs"
+
+[[bin]]
+name = "codecrafters-shell"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
