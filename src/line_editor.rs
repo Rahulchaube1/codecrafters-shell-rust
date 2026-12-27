@@ -145,9 +145,17 @@ fn read_tty_line(
                     // Argument completion: programmable completion first, then filename completion.
                     let arg_prefix = buffer[last_space + 1..].to_string();
                     let arg_len = arg_prefix.len();
-                    let cmd_name = buffer.split_whitespace().next().unwrap_or("").to_string();
+                    let before = &buffer[..last_space];
+                    let cmd_name = before.split_whitespace().next().unwrap_or("").to_string();
+                    let prev_word = before
+                        .split_whitespace()
+                        .last()
+                        .unwrap_or(&cmd_name)
+                        .to_string();
 
-                    if let Some(prog_matches) = completions.complete(&cmd_name, &arg_prefix) {
+                    if let Some(prog_matches) =
+                        completions.complete(&cmd_name, &arg_prefix, &prev_word, &buffer)
+                    {
                         apply_word_completion(
                             &mut buffer,
                             arg_len,

@@ -142,8 +142,8 @@ fn handle_complete(
     completions: &mut CompletionRegistry,
 ) {
     if args.is_empty() {
-        for (cmd, wordlist) in completions.iter() {
-            let _ = writeln!(stdout, "complete -W '{wordlist}' {cmd}");
+        for (cmd, spec) in completions.iter() {
+            let _ = writeln!(stdout, "{}", spec.format_for_print(cmd));
         }
         let _ = stdout.flush();
         return;
@@ -152,13 +152,13 @@ fn handle_complete(
     match args[0].as_str() {
         "-p" => {
             if args.len() == 1 {
-                for (cmd, wordlist) in completions.iter() {
-                    let _ = writeln!(stdout, "complete -W '{wordlist}' {cmd}");
+                for (cmd, spec) in completions.iter() {
+                    let _ = writeln!(stdout, "{}", spec.format_for_print(cmd));
                 }
             } else {
                 for cmd in &args[1..] {
-                    if let Some(wordlist) = completions.get(cmd) {
-                        let _ = writeln!(stdout, "complete -W '{wordlist}' {cmd}");
+                    if let Some(spec) = completions.get(cmd) {
+                        let _ = writeln!(stdout, "{}", spec.format_for_print(cmd));
                     } else {
                         let _ = writeln!(stderr, "complete: {cmd}: no completion specification");
                     }
@@ -175,7 +175,18 @@ fn handle_complete(
             }
             let wordlist = &args[1];
             for cmd in &args[2..] {
-                completions.register(cmd.clone(), wordlist.clone());
+                completions.register_wordlist(cmd.clone(), wordlist.clone());
+            }
+        }
+        "-C" => {
+            if args.len() < 3 {
+                let _ = writeln!(stderr, "complete: -C: option requires an argument");
+                let _ = stderr.flush();
+                return;
+            }
+            let helper = &args[1];
+            for cmd in &args[2..] {
+                completions.register_command(cmd.clone(), helper.clone());
             }
         }
         "-r" => {
@@ -191,10 +202,9 @@ fn handle_complete(
             }
         }
         _ => {
-            // Print specs if invoked with command names directly.
             for cmd in args {
-                if let Some(wordlist) = completions.get(cmd) {
-                    let _ = writeln!(stdout, "complete -W '{wordlist}' {cmd}");
+                if let Some(spec) = completions.get(cmd) {
+                    let _ = writeln!(stdout, "{}", spec.format_for_print(cmd));
                 } else {
                     let _ = writeln!(stderr, "complete: {cmd}: no completion specification");
                 }
